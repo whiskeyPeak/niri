@@ -36,6 +36,7 @@ use std::mem;
 use std::rc::Rc;
 use std::time::Duration;
 
+use closing_window::{ClosingWindow, ClosingWindowRenderElement};
 use monitor::{InsertHint, InsertPosition, InsertWorkspace, MonitorAddWindowTarget};
 use niri_config::utils::MergeWith as _;
 use niri_config::{
@@ -44,7 +45,9 @@ use niri_config::{
 use niri_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
 use scrolling::{Column, ColumnWidth};
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
-use smithay::backend::renderer::element::utils::RescaleRenderElement;
+use smithay::backend::renderer::element::utils::{
+    Relocate, RelocateRenderElement, RescaleRenderElement,
+};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::output::{self, Output};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -99,6 +102,14 @@ const INTERACTIVE_MOVE_START_THRESHOLD: f64 = 256. * 256.;
 /// Opacity of interactively moved tiles targeting the scrolling layout.
 const INTERACTIVE_MOVE_ALPHA: f64 = 0.75;
 
+/// Opacity of interactively moved tiles inside the overview trash.
+const OVERVIEW_TRASH_ALPHA: f64 = 0.5;
+
+/// How long a window dropped into the overview trash may take to close.
+///
+/// If it doesn't close in time (for example, it asks to save changes), it is put back.
+const OVERVIEW_TRASH_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// Amount of touchpad movement to toggle the overview.
 const OVERVIEW_GESTURE_MOVEMENT: f64 = 300.;
 
@@ -115,6 +126,13 @@ niri_render_elements! {
         Wayland = WaylandSurfaceRenderElement<R>,
         SolidColor = SolidColorRenderElement,
         BackgroundEffect = BackgroundEffectElement,
+    }
+}
+
+niri_render_elements! {
+    InteractiveMoveRenderElement<R> => {
+        Tile = RescaleRenderElement<TileRenderElement<R>>,
+        ClosingWindow = RelocateRenderElement<RescaleRenderElement<ClosingWindowRenderElement>>,
     }
 }
 
@@ -372,6 +390,37 @@ pub struct Layout<W: LayoutElement> {
     overview_progress: Option<OverviewProgress>,
     /// Configurable properties of the layout.
     options: Rc<Options>,
+    /// Placement of the overview trash UI, for putting the interactively moved window inside it.
+    overview_trash: Option<OverviewTrashPlacement>,
+    /// Windows closing inside the overview trash.
+    overview_trash_closing: Vec<TrashClosingWindow>,
+}
+
+/// Window closing inside the overview trash, following it as it slides away.
+#[derive(Debug)]
+struct TrashClosingWindow {
+    closing: ClosingWindow,
+    output: Output,
+    tile_size: Size<f64, Logical>,
+    /// Scale of the window inside the trash.
+    scale: f64,
+    /// Current center of the trash.
+    center: Point<f64, Logical>,
+    /// Location of the window relative to the trash center.
+    offset: Point<f64, Logical>,
+}
+
+/// Where the overview trash is, for putting the interactively moved window inside it.
+#[derive(Debug)]
+pub struct OverviewTrashPlacement {
+    /// Output where the trash is.
+    pub output: Output,
+    /// Current center of the trash within the output.
+    pub center: Point<f64, Logical>,
+    /// Progress of the moved window going into the trash, from 0 to 1.
+    pub progress: f64,
+    /// Whether the moved window is over the trash, i.e. dropping it there will close it.
+    pub hovered: bool,
 }
 
 #[derive(Debug)]
@@ -418,6 +467,8 @@ enum InteractiveMoveState<W: LayoutElement> {
         ///
         /// This helps the pointer remain inside the window as it resizes.
         pointer_ratio_within_window: (f64, f64),
+        /// Output and pointer position within it where the move started.
+        start: (Output, Point<f64, Logical>),
     },
     /// Moving; the window is no longer in the layout.
     Moving(InteractiveMoveData<W>),
@@ -451,6 +502,14 @@ struct InteractiveMoveData<W: LayoutElement> {
     /// config overrides for the workspace where the move originated from. As soon as the window
     /// moves over some different workspace though, this override will reset.
     pub(self) workspace_config: Option<(WorkspaceId, niri_config::LayoutPart)>,
+    /// Output and pointer position within it where the move started.
+    ///
+    /// Used to put the window back if it was dropped into the overview trash but didn't close.
+    pub(self) start: (Output, Point<f64, Logical>),
+    /// Time when the window was dropped into the overview trash, if it was.
+    ///
+    /// The window remains in the trash until it closes, or until a timeout runs out.
+    pub(self) trashed_at: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -723,6 +782,8 @@ impl<W: LayoutElement> Layout<W> {
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
             dnd: None,
+            overview_trash: None,
+            overview_trash_closing: Vec::new(),
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
@@ -748,6 +809,8 @@ impl<W: LayoutElement> Layout<W> {
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
             dnd: None,
+            overview_trash: None,
+            overview_trash_closing: Vec::new(),
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
@@ -2460,6 +2523,11 @@ impl<W: LayoutElement> Layout<W> {
         output: &Output,
         pos_within_output: Point<f64, Logical>,
     ) -> Option<(&W, HitType)> {
+        // The window is shrunk inside the trash and no longer under the pointer.
+        if self.is_interactive_move_in_or_over_trash() {
+            return None;
+        }
+
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.output == *output {
                 if self.overview_progress.is_some() {
@@ -2528,6 +2596,121 @@ impl<W: LayoutElement> Layout<W> {
         compute_overview_zoom(&self.options, progress)
     }
 
+    /// Sets the placement of the overview trash, or `None` if it isn't shown.
+    pub fn set_overview_trash(&mut self, placement: Option<OverviewTrashPlacement>) {
+        let was_in_trash = self.is_interactive_move_in_or_over_trash();
+
+        if let Some(trash) = &placement {
+            for closing in &mut self.overview_trash_closing {
+                if closing.output == trash.output {
+                    closing.center = trash.center;
+                }
+            }
+        }
+        self.overview_trash = placement;
+        let in_trash = self.is_interactive_move_in_or_over_trash();
+
+        // Make the window more translucent inside the trash.
+        if was_in_trash != in_trash {
+            if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+                let alpha = if move_.is_floating {
+                    1.
+                } else {
+                    INTERACTIVE_MOVE_ALPHA
+                };
+                let to = if in_trash {
+                    OVERVIEW_TRASH_ALPHA
+                } else {
+                    alpha
+                };
+
+                let config = self.options.animations.window_movement.0;
+                move_.tile.animate_alpha(alpha, to, config);
+                if to != 1. {
+                    move_.tile.hold_alpha_animation_after_done();
+                }
+            }
+        }
+    }
+
+    /// Returns the output and the pointer position for the window being interactively moved.
+    ///
+    /// Returns `None` if no window is being moved, including when it was dropped into the
+    /// overview trash.
+    pub fn interactive_move_pointer(&self) -> Option<(&Output, Point<f64, Logical>)> {
+        match &self.interactive_move {
+            Some(InteractiveMoveState::Moving(move_)) if move_.trashed_at.is_none() => {
+                Some((&move_.output, move_.pointer_pos_within_output))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns whether a window was dropped into the overview trash and is waiting to close.
+    pub fn interactive_move_is_in_trash(&self) -> bool {
+        matches!(
+            &self.interactive_move,
+            Some(InteractiveMoveState::Moving(move_)) if move_.trashed_at.is_some()
+        )
+    }
+
+    /// Returns the overview trash placement if it's on the output of the moved window.
+    fn overview_trash_for(
+        &self,
+        move_: &InteractiveMoveData<W>,
+    ) -> Option<&OverviewTrashPlacement> {
+        self.overview_trash
+            .as_ref()
+            .filter(|trash| trash.output == move_.output)
+    }
+
+    /// Returns whether the interactively moved window is in or going into the overview trash.
+    fn is_interactive_move_in_or_over_trash(&self) -> bool {
+        match &self.interactive_move {
+            Some(InteractiveMoveState::Moving(move_)) => {
+                move_.trashed_at.is_some()
+                    || self
+                        .overview_trash_for(move_)
+                        .is_some_and(|trash| trash.hovered)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns where to render the interactively moved tile, and at what scale.
+    ///
+    /// This accounts for the tile shrinking into the overview trash.
+    fn interactive_move_render_location_and_scale(
+        &self,
+        move_: &InteractiveMoveData<W>,
+        zoom: f64,
+    ) -> (Point<f64, Logical>, f64) {
+        let loc = move_.tile_render_location(zoom);
+
+        let Some(trash) = self.overview_trash_for(move_) else {
+            return (loc, zoom);
+        };
+        let progress = trash.progress;
+        if progress <= 0. {
+            return (loc, zoom);
+        }
+
+        // Inside the trash, the window is centered at half its size.
+        let trash_scale = zoom / 2.;
+        let trash_loc = trash.center - move_.tile.tile_size().to_point().upscale(trash_scale / 2.);
+
+        let loc = loc + (trash_loc - loc).upscale(progress);
+        let scale = zoom + (trash_scale - zoom) * progress;
+
+        // Round to physical pixels.
+        let output_scale = Scale::from(move_.output.current_scale().fractional_scale());
+        let loc = loc
+            .to_physical_precise_round(output_scale)
+            .to_logical(output_scale);
+
+        (loc, scale)
+    }
+
     #[cfg(test)]
     fn verify_invariants(&self) {
         use std::collections::HashSet;
@@ -2543,6 +2726,7 @@ impl<W: LayoutElement> Layout<W> {
                     window_id,
                     pointer_delta: _,
                     pointer_ratio_within_window: _,
+                    start: _,
                 } => {
                     assert!(
                         self.has_window(window_id),
@@ -2739,10 +2923,28 @@ impl<W: LayoutElement> Layout<W> {
             is_dnd = true;
         }
 
+        // Put the window back if it was dropped into the overview trash but didn't close in time.
+        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+            if let Some(trashed_at) = move_.trashed_at {
+                let now = self.clock.now_unadjusted();
+                if OVERVIEW_TRASH_CLOSE_TIMEOUT <= now.saturating_sub(trashed_at) {
+                    self.interactive_move_untrash();
+                }
+            }
+        }
+
+        self.overview_trash_closing.retain_mut(|closing| {
+            closing.closing.advance_animations();
+            closing.closing.are_animations_ongoing()
+        });
+
+        let in_trash = self.is_interactive_move_in_or_over_trash();
+
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             move_.tile.advance_animations();
 
-            if dnd_scroll.is_none() {
+            // Don't scroll the view while the window is in or above the trash.
+            if dnd_scroll.is_none() && !in_trash {
                 dnd_scroll = Some((
                     move_.output.clone(),
                     move_.pointer_pos_within_output,
@@ -2868,6 +3070,14 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn are_animations_ongoing(&self, output: Option<&Output>) -> bool {
+        if self
+            .overview_trash_closing
+            .iter()
+            .any(|closing| output.is_none_or(|output| closing.output == *output))
+        {
+            return true;
+        }
+
         // Keep advancing animations if we might need to scroll the view.
         if let Some(dnd) = &self.dnd {
             if output.is_none_or(|output| *output == dnd.output) {
@@ -2881,8 +3091,9 @@ impl<W: LayoutElement> Layout<W> {
                     return true;
                 }
 
-                // Keep advancing animations if we might need to scroll the view.
-                if !move_.is_floating || self.overview_open {
+                // Keep advancing animations if we might need to scroll the view, or to put back the
+                // window from the trash if it doesn't close.
+                if !move_.is_floating || self.overview_open || move_.trashed_at.is_some() {
                     return true;
                 }
             }
@@ -2986,6 +3197,10 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         if !matches!(self.interactive_move, Some(InteractiveMoveState::Moving(_))) {
+            return;
+        }
+        // The window won't be inserted when dropped into the trash.
+        if self.is_interactive_move_in_or_over_trash() {
             return;
         }
         let Some(InteractiveMoveState::Moving(move_)) = self.interactive_move.take() else {
@@ -3969,6 +4184,9 @@ impl<W: LayoutElement> Layout<W> {
         output: &Output,
         start_pos_within_output: Point<f64, Logical>,
     ) -> bool {
+        // A window waiting to close in the overview trash shouldn't block new moves.
+        self.interactive_move_untrash();
+
         if self.interactive_move.is_some() {
             return false;
         }
@@ -4008,6 +4226,7 @@ impl<W: LayoutElement> Layout<W> {
             window_id,
             pointer_delta: Point::from((0., 0.)),
             pointer_ratio_within_window,
+            start: (output.clone(), start_pos_within_output),
         });
 
         for mon in self.monitors_mut() {
@@ -4040,12 +4259,14 @@ impl<W: LayoutElement> Layout<W> {
                 window_id,
                 mut pointer_delta,
                 pointer_ratio_within_window,
+                start,
             } => {
                 if window_id != *window {
                     self.interactive_move = Some(InteractiveMoveState::Starting {
                         window_id,
                         pointer_delta,
                         pointer_ratio_within_window,
+                        start,
                     });
                     return false;
                 }
@@ -4085,6 +4306,7 @@ impl<W: LayoutElement> Layout<W> {
                     window_id: window_id.clone(),
                     pointer_delta,
                     pointer_ratio_within_window,
+                    start: start.clone(),
                 });
 
                 if !is_floating && sq_dist < INTERACTIVE_MOVE_START_THRESHOLD {
@@ -4182,6 +4404,8 @@ impl<W: LayoutElement> Layout<W> {
                     pointer_ratio_within_window,
                     output_config,
                     workspace_config,
+                    start,
+                    trashed_at: None,
                 };
 
                 if let Some((tile_pos, zoom)) = tile_pos {
@@ -4193,7 +4417,8 @@ impl<W: LayoutElement> Layout<W> {
                 self.interactive_move = Some(InteractiveMoveState::Moving(data));
             }
             InteractiveMoveState::Moving(mut move_) => {
-                if window != move_.tile.window().id() {
+                // A window in the overview trash is no longer being moved.
+                if window != move_.tile.window().id() || move_.trashed_at.is_some() {
                     self.interactive_move = Some(InteractiveMoveState::Moving(move_));
                     return false;
                 }
@@ -4297,7 +4522,8 @@ impl<W: LayoutElement> Layout<W> {
             InteractiveMoveState::Moving(move_) => move_,
         };
 
-        if window != move_.tile.window().id() {
+        // A window in the trash is put back with interactive_move_untrash().
+        if window != move_.tile.window().id() || move_.trashed_at.is_some() {
             return;
         }
 
@@ -4504,6 +4730,61 @@ impl<W: LayoutElement> Layout<W> {
                 );
             }
         }
+    }
+
+    /// Ends the interactive move of `window` by dropping it into the overview trash.
+    ///
+    /// The window is kept in the trash until it is removed, so the caller should ask it to close.
+    /// If it doesn't close in time, it is put back into the layout.
+    ///
+    /// Returns `false` if the window isn't being moved.
+    pub fn interactive_move_drop_to_trash(&mut self, window: &W::Id) -> bool {
+        let now = self.clock.now_unadjusted();
+        let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move else {
+            return false;
+        };
+        if window != move_.tile.window().id() || move_.trashed_at.is_some() {
+            return false;
+        }
+
+        move_.trashed_at = Some(now);
+
+        // The window is no longer dragged around; stop scrolling the view for it.
+        for mon in self.monitors_mut() {
+            mon.dnd_scroll_gesture_end();
+        }
+        for ws in self.workspaces_mut() {
+            ws.dnd_scroll_gesture_end();
+        }
+
+        true
+    }
+
+    /// Puts a window that was dropped into the overview trash back into the layout.
+    fn interactive_move_untrash(&mut self) {
+        let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move else {
+            return;
+        };
+        if move_.trashed_at.take().is_none() {
+            return;
+        }
+
+        // Put it back roughly where it came from.
+        let (start_output, start_pos) = &move_.start;
+        if *start_output == move_.output {
+            move_.pointer_pos_within_output = *start_pos;
+        }
+
+        // The window is tiny inside the trash, so rather than flying it back, pop it in place.
+        move_.tile.start_open_animation();
+        move_.tile.animate_alpha(
+            OVERVIEW_TRASH_ALPHA,
+            1.,
+            self.options.animations.window_movement.0,
+        );
+
+        let id = move_.tile.window().id().clone();
+        self.interactive_move_end(&id);
     }
 
     pub fn interactive_move_is_moving_above_output(&self, output: &Output) -> bool {
@@ -4924,6 +5205,65 @@ impl<W: LayoutElement> Layout<W> {
 
         let zoom = self.overview_zoom();
 
+        // Windows closing inside the overview trash animate there at their current size.
+        let trash = match &self.interactive_move {
+            Some(InteractiveMoveState::Moving(move_))
+                if move_.tile.window().id() == window
+                    && self.is_interactive_move_in_or_over_trash() =>
+            {
+                self.overview_trash_for(move_).map(|trash| {
+                    let (loc, scale) = self.interactive_move_render_location_and_scale(move_, zoom);
+                    (trash.center, loc, scale)
+                })
+            }
+            _ => None,
+        };
+        if let Some((center, loc, scale)) = trash {
+            let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move else {
+                unreachable!()
+            };
+            let Some(snapshot) = move_.tile.take_unmap_snapshot() else {
+                return;
+            };
+            let tile_size = move_.tile.tile_size();
+            let output = move_.output.clone();
+
+            let anim = Animation::new(
+                self.clock.clone(),
+                0.,
+                1.,
+                0.,
+                self.options.animations.window_close.anim,
+            );
+            let blocker = if self.options.disable_transactions {
+                TransactionBlocker::completed()
+            } else {
+                blocker
+            };
+            let output_scale = Scale::from(output.current_scale().fractional_scale());
+
+            match ClosingWindow::new(
+                renderer,
+                snapshot,
+                output_scale,
+                tile_size,
+                Point::default(),
+                blocker,
+                anim,
+            ) {
+                Ok(closing) => self.overview_trash_closing.push(TrashClosingWindow {
+                    closing,
+                    output,
+                    tile_size,
+                    scale,
+                    center,
+                    offset: loc - center,
+                }),
+                Err(err) => warn!("error creating a closing window animation: {err:?}"),
+            }
+            return;
+        }
+
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().id() == window {
                 let Some(snapshot) = move_.tile.take_unmap_snapshot() else {
@@ -4973,12 +5313,34 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn render_interactive_move_for_output<R: NiriRenderer>(
         &self,
-        ctx: RenderCtx<R>,
+        mut ctx: RenderCtx<R>,
         output: &Output,
-        push: &mut dyn FnMut(RescaleRenderElement<TileRenderElement<R>>),
+        push: &mut dyn FnMut(InteractiveMoveRenderElement<R>),
     ) {
         if self.update_render_elements_time != self.clock.now() {
             error!("clock moved between updating render elements and rendering");
+        }
+
+        let scale = Scale::from(output.current_scale().fractional_scale());
+
+        for closing in self.overview_trash_closing.iter().rev() {
+            if closing.output != *output {
+                continue;
+            }
+
+            let view_rect = Rectangle::from_size(closing.tile_size);
+            let Some(elem) = closing.closing.render(ctx.as_gles(), view_rect, scale) else {
+                continue;
+            };
+
+            let loc = closing.center + closing.offset;
+            let elem = RescaleRenderElement::from_element(elem, Point::default(), closing.scale);
+            let elem = RelocateRenderElement::from_element(
+                elem,
+                loc.to_physical_precise_round(scale),
+                Relocate::Relative,
+            );
+            push(elem.into());
         }
 
         let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
@@ -4989,19 +5351,20 @@ impl<W: LayoutElement> Layout<W> {
             return;
         }
 
-        let scale = Scale::from(move_.output.current_scale().fractional_scale());
         let zoom = self.overview_zoom();
-        let pos_in_backdrop = move_.tile_render_location(zoom);
-        let xray_pos = XrayPos::new(pos_in_backdrop, zoom);
+        let (pos_in_backdrop, tile_scale) =
+            self.interactive_move_render_location_and_scale(move_, zoom);
+        let xray_pos = XrayPos::new(pos_in_backdrop, tile_scale);
 
         move_
             .tile
             .render(ctx, pos_in_backdrop, xray_pos, true, &mut |elem| {
-                push(RescaleRenderElement::from_element(
+                let elem = RescaleRenderElement::from_element(
                     elem,
                     pos_in_backdrop.to_physical_precise_round(scale),
-                    zoom,
-                ));
+                    tile_scale,
+                );
+                push(elem.into());
             });
     }
 
@@ -5026,7 +5389,10 @@ impl<W: LayoutElement> Layout<W> {
             win.send_pending_configure();
             win.refresh();
 
-            ongoing_scrolling_dnd.get_or_insert(!move_.is_floating);
+            // A window in the trash is no longer being dragged around.
+            if move_.trashed_at.is_none() {
+                ongoing_scrolling_dnd.get_or_insert(!move_.is_floating);
+            }
         } else if let Some(InteractiveMoveState::Starting { window_id, .. }) =
             &self.interactive_move
         {
