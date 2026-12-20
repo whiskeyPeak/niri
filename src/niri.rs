@@ -156,10 +156,10 @@ use crate::input::{
 use crate::ipc::server::IpcServer;
 use crate::layer::mapped::LayerSurfaceRenderElement;
 use crate::layer::MappedLayer;
-use crate::layout::tile::TileRenderElement;
 use crate::layout::workspace::{Workspace, WorkspaceId};
 use crate::layout::{
-    HitType, Layout, LayoutElement as _, LayoutElementRenderElement, MonitorRenderElement,
+    HitType, InteractiveMoveRenderElement, Layout, LayoutElement as _, LayoutElementRenderElement,
+    MonitorRenderElement,
 };
 use crate::niri_render_elements;
 use crate::protocols::ext_workspace::{self, ExtWorkspaceManagerState};
@@ -187,6 +187,7 @@ use crate::ui::config_error_notification::ConfigErrorNotification;
 use crate::ui::exit_confirm_dialog::{ExitConfirmDialog, ExitConfirmDialogRenderElement};
 use crate::ui::hotkey_overlay::HotkeyOverlay;
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
+use crate::ui::overview_trash::{OverviewTrash, OverviewTrashRenderElement};
 use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
@@ -461,6 +462,7 @@ pub struct Niri {
     pub locked_hint: Option<bool>,
 
     pub screenshot_ui: ScreenshotUi,
+    pub overview_trash: OverviewTrash,
     pub config_error_notification: ConfigErrorNotification,
     pub hotkey_overlay: HotkeyOverlay,
     pub exit_confirm_dialog: ExitConfirmDialog,
@@ -2898,6 +2900,7 @@ impl Niri {
         let mods_with_tablet_stylus_binds = mods_with_tablet_stylus_binds(mod_key, &config_.binds);
 
         let screenshot_ui = ScreenshotUi::new(animation_clock.clone(), config.clone());
+        let overview_trash = OverviewTrash::new(animation_clock.clone(), config.clone());
         let window_mru_ui = WindowMruUi::new(config.clone());
         let config_error_notification =
             ConfigErrorNotification::new(animation_clock.clone(), config.clone());
@@ -3156,6 +3159,7 @@ impl Niri {
             locked_hint: None,
 
             screenshot_ui,
+            overview_trash,
             config_error_notification,
             hotkey_overlay,
             exit_confirm_dialog,
@@ -4767,10 +4771,53 @@ impl Niri {
         }
     }
 
+    /// Shows the overview trash while moving a window in the overview.
+    fn update_overview_trash(&mut self) {
+        let moving = self
+            .layout
+            .interactive_move_pointer()
+            .filter(|_| self.layout.is_overview_open())
+            .map(|(output, pos)| (output.clone(), pos));
+
+        if let Some((output, pos)) = moving {
+            self.overview_trash.open(&output);
+            let hovered = self.overview_trash.contains(&output, pos);
+            self.overview_trash.set_hovered(hovered);
+        } else {
+            self.overview_trash.close();
+            // Keep a window dropped into the trash inside it until it closes.
+            let in_trash = self.layout.interactive_move_is_in_trash();
+            self.overview_trash.set_hovered(in_trash);
+        }
+
+        self.overview_trash.advance_animations();
+        self.layout
+            .set_overview_trash(self.overview_trash.placement());
+    }
+
+    /// Ends the interactive move of `window`, closing it if it was dropped into the overview
+    /// trash.
+    pub fn interactive_move_end(&mut self, window: &Window) {
+        let over_trash = self.layout.is_overview_open()
+            && self
+                .layout
+                .interactive_move_pointer()
+                .is_some_and(|(output, pos)| self.overview_trash.contains(output, pos));
+
+        if over_trash && self.layout.interactive_move_drop_to_trash(window) {
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.send_close();
+            }
+        } else {
+            self.layout.interactive_move_end(window);
+        }
+    }
+
     pub fn advance_animations(&mut self) {
         let _span = tracy_client::span!("Niri::advance_animations");
 
         self.layout.advance_animations();
+        self.update_overview_trash();
         self.config_error_notification.advance_animations();
         self.exit_confirm_dialog.advance_animations();
         self.screenshot_ui.advance_animations();
@@ -5133,6 +5180,8 @@ impl Niri {
         if mon.render_above_top_layer() {
             self.layout
                 .render_interactive_move_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
+            self.overview_trash
+                .render_output(ctx.renderer, output, &mut |elem| push(elem.into()));
 
             mon.render_insert_hint_between_workspaces(ctx.renderer, &mut |elem| push(elem.into()));
 
@@ -5154,6 +5203,8 @@ impl Niri {
 
             self.layout
                 .render_interactive_move_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
+            self.overview_trash
+                .render_output(ctx.renderer, output, &mut |elem| push(elem.into()));
 
             mon.render_insert_hint_between_workspaces(ctx.renderer, &mut |elem| push(elem.into()));
 
@@ -5389,6 +5440,7 @@ impl Niri {
                 self.config_error_notification.are_animations_ongoing();
             state.unfinished_animations_remain |= self.exit_confirm_dialog.are_animations_ongoing();
             state.unfinished_animations_remain |= self.screenshot_ui.are_animations_ongoing();
+            state.unfinished_animations_remain |= self.overview_trash.are_animations_ongoing();
             state.unfinished_animations_remain |= self.window_mru_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= state.screen_transition.is_some();
 
@@ -8189,7 +8241,7 @@ niri_render_elements! {
 niri_render_elements! {
     OutputRenderElements<R> => {
         Monitor = MonitorRenderElement<R>,
-        RescaledTile = RescaleRenderElement<TileRenderElement<R>>,
+        InteractiveMove = InteractiveMoveRenderElement<R>,
         LayerSurface = LayerSurfaceRenderElement<R>,
         RelocatedLayerSurface = CropRenderElement<RelocateRenderElement<RescaleRenderElement<
             LayerSurfaceRenderElement<R>
@@ -8203,6 +8255,7 @@ niri_render_elements! {
         ScreenshotUi = ScreenshotUiRenderElement,
         WindowMruUi = WindowMruUiRenderElement<R>,
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
+        OverviewTrash = OverviewTrashRenderElement,
         Texture = PrimaryGpuTextureRenderElement,
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,

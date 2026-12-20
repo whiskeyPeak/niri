@@ -221,7 +221,9 @@ impl TouchOverviewGrab {
                 layout.workspace_switch_gesture_end(Some(false));
             }
             GestureState::InteractiveMove => {
-                layout.interactive_move_end(self.window.as_ref().unwrap());
+                state
+                    .niri
+                    .interactive_move_end(self.window.as_ref().unwrap());
             }
         };
 

@@ -100,7 +100,7 @@ impl MoveGrab {
 
                 layout.activate_window(&self.window);
             }
-            GestureState::Move => layout.interactive_move_end(&self.window),
+            GestureState::Move => data.niri.interactive_move_end(&self.window),
             GestureState::ViewOffset => {
                 layout.view_offset_gesture_end(Some(false));
             }
